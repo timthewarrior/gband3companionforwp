@@ -14,6 +14,7 @@ namespace GBandSilverlight
 {
     public partial class MainPage : PhoneApplicationPage
     {
+        public static QRingBleService ActiveBle;
         private readonly QRingBleService _ble = new QRingBleService();
         private Pivot _pivot;
         private readonly TextBlock _statusText = new TextBlock { Text = "Connecting to G-Band 3...", TextWrapping = TextWrapping.Wrap, Foreground = new SolidColorBrush(Colors.Gray), Margin = new Thickness(12, 4, 12, 46) };
@@ -24,11 +25,11 @@ namespace GBandSilverlight
         private readonly TextBlock _spo2Text = new TextBlock { Text = "-- %", FontSize = 36, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock _stressText = new TextBlock { Text = "--", FontSize = 36, FontWeight = FontWeights.SemiBold };
         private readonly TextBlock _sleepTotalText = new TextBlock { Text = "0h 0m", FontSize = 44, FontWeight = FontWeights.Bold };
-        private readonly TextBlock _sleepBreakdownText = new TextBlock { Text = "Deep: 0m  |  Light: 0m  |  Awake: 0m", Foreground = new SolidColorBrush(Colors.LightGray), FontSize = 18 };
+        private readonly TextBlock _sleepBreakdownText = new TextBlock { Text = "Deep: 0 mins  |  Light: 0 mins", Foreground = new SolidColorBrush(Colors.LightGray), FontSize = 18 };
 
         public MainPage()
         {
-            InitializeComponent(); try { Windows.UI.Notifications.TileUpdateManager.CreateTileUpdaterForApplication().Clear(); } catch { }
+            InitializeComponent(); ActiveBle = _ble; try { Windows.UI.Notifications.TileUpdateManager.CreateTileUpdaterForApplication().Clear(); } catch { }
             BuildMetroPivotUi();
             BuildMinimizedMenuBar();
             LoadCachedValues();
@@ -54,34 +55,36 @@ namespace GBandSilverlight
             });
             _ble.StressReceived += val => Dispatcher.BeginInvoke(() =>
             {
-                _stressText.Text = val.ToString();
+                string lvl = val < 30 ? "Relaxed" : (val < 60 ? "Normal" : (val < 80 ? "Medium" : "High")); _stressText.Text = val + " (" + lvl + ")";
                 SaveVitalsCache("CachedStress", val);
             });
             _ble.StepsReceived += (steps, dist, cal) => Dispatcher.BeginInvoke(() =>
             {
                 _stepsText.Text = steps.ToString();
                 _distCalText.Text = dist + " m  |  " + cal + " kcal";
-                var settings = IsolatedStorageSettings.ApplicationSettings;
-                settings["CachedSteps"] = steps;
-                    settings["CachedMeters"] = dist;
-                    settings["CachedDistance"] = dist;
-                settings["CachedDist"] = dist;
-                settings["CachedKcal"] = cal; settings["CachedTodayUpdated"] = DateTime.Now.ToString("dd/MM HH:mm");
-                settings.Save();
+                SharedStateStore.SetMany(new System.Collections.Generic.Dictionary<string, string>
+                {
+                    { "CachedSteps", steps.ToString() },
+                    { "CachedMeters", dist.ToString() },
+                    { "CachedDistance", dist.ToString() },
+                    { "CachedCalories", cal.ToString() },
+                    { "CachedKcal", cal.ToString() },
+                    { "CachedTodayUpdated", DateTime.Now.ToString("dd/MM HH:mm") }
+                });
                 ScheduledAgent.UpdatePrimaryTodayTile();
             });
             _ble.SleepReceived += (deep, light, awake) => Dispatcher.BeginInvoke(() =>
             {
                 int total = deep + light;
                 _sleepTotalText.Text = (total / 60) + "h " + (total % 60) + "m";
-                _sleepBreakdownText.Text = "Deep: " + deep + "m  |  Light: " + light + "m  |  Awake: " + awake + "m";
+                _sleepBreakdownText.Text = "Deep: " + deep + " mins  |  Light: " + light + " mins";
                 var settings = IsolatedStorageSettings.ApplicationSettings;
                 settings["CachedSleepDeep"] = deep;
                 settings["CachedSleepLight"] = light;
                 settings["CachedSleepAwake"] = awake;
                 settings["CachedSleepUpdated"] = DateTime.Now.ToString("dd/MM HH:mm");
                 settings.Save();
-                ScheduledAgent.UpdateSleepSecondaryTile();
+                SharedStateStore.SetMany(new System.Collections.Generic.Dictionary<string, string> { { "CachedSleepTotal", (total / 60) + "h " + (total % 60) + "m" }, { "CachedSleepStages", "D:" + deep + " mins L:" + light + " mins" }, { "CachedSleepUpdated", DateTime.Now.ToString("dd/MM HH:mm") } }); ScheduledAgent.UpdateSleepSecondaryTile();
             });
 
             Loaded += async (s, e) => await AutoConnectAndSyncAsync();
@@ -126,7 +129,7 @@ namespace GBandSilverlight
             }
             if (settings.Contains("CachedHr")) _hrText.Text = settings["CachedHr"] + " BPM";
             if (settings.Contains("CachedSpo2")) _spo2Text.Text = settings["CachedSpo2"] + " %";
-            if (settings.Contains("CachedStress")) _stressText.Text = settings["CachedStress"].ToString();
+            if (settings.Contains("CachedStress")) { int sv = Convert.ToInt32(settings["CachedStress"]); string slvl = sv < 30 ? "Relaxed" : (sv < 60 ? "Normal" : (sv < 80 ? "Medium" : "High")); _stressText.Text = sv + " (" + slvl + ")"; }
             if (settings.Contains("CachedSleepDeep") || settings.Contains("CachedSleepLight"))
             {
                 int deep = settings.Contains("CachedSleepDeep") ? (int)settings["CachedSleepDeep"] : 0;
@@ -134,7 +137,7 @@ namespace GBandSilverlight
                 int awake = settings.Contains("CachedSleepAwake") ? (int)settings["CachedSleepAwake"] : 0;
                 int total = deep + light;
                 _sleepTotalText.Text = (total / 60) + "h " + (total % 60) + "m";
-                _sleepBreakdownText.Text = "Deep: " + deep + "m  |  Light: " + light + "m  |  Awake: " + awake + "m";
+                _sleepBreakdownText.Text = "Deep: " + deep + " mins  |  Light: " + light + " mins";
             }
 
             if (!settings.Contains("BgSyncEnabled"))
@@ -146,7 +149,7 @@ namespace GBandSilverlight
 
             bool bgEnabled = (bool)settings["BgSyncEnabled"];
             SettingsPage.ConfigurePeriodicAgent(bgEnabled);
-            ScheduledAgent.UpdateAllLiveTiles();
+            try { ScheduledAgent.UpdateAllLiveTiles(); } catch { }
         }
 
         private void SaveVitalsCache(string key, int val)
@@ -155,7 +158,7 @@ namespace GBandSilverlight
             settings[key] = val;
             settings["CachedVitalsUpdated"] = DateTime.Now.ToString("dd/MM HH:mm");
             settings.Save();
-            ScheduledAgent.UpdateVitalsSecondaryTile();
+            SharedStateStore.SetMany(new System.Collections.Generic.Dictionary<string, string> { { "CachedHr", _hrText.Text.Replace(" BPM", "") }, { "CachedSpo2", _spo2Text.Text.Replace(" %", "") }, { "CachedStress", _stressText.Text.Split(' ')[0] }, { "CachedVitalsUpdated", DateTime.Now.ToString("dd/MM HH:mm") } }); ScheduledAgent.UpdateVitalsSecondaryTile();
         }
 
         private void PinVitalsTile()
@@ -165,7 +168,7 @@ namespace GBandSilverlight
                 var existing = ShellTile.ActiveTiles.FirstOrDefault(t => t.NavigationUri.ToString() == ScheduledAgent.VitalsTileUri.ToString());
                 if (existing != null)
                 {
-                    ScheduledAgent.UpdateVitalsSecondaryTile();
+                    SharedStateStore.SetMany(new System.Collections.Generic.Dictionary<string, string> { { "CachedHr", _hrText.Text.Replace(" BPM", "") }, { "CachedSpo2", _spo2Text.Text.Replace(" %", "") }, { "CachedStress", _stressText.Text.Split(' ')[0] }, { "CachedVitalsUpdated", DateTime.Now.ToString("dd/MM HH:mm") } }); ScheduledAgent.UpdateVitalsSecondaryTile();
                     _statusText.Text = "Vitals tile already pinned (updated).";
                     return;
                 }
@@ -280,6 +283,13 @@ namespace GBandSilverlight
         }
     }
 }
+
+
+
+
+
+
+
 
 
 

@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.IO.IsolatedStorage;
@@ -14,15 +15,142 @@ using Windows.Devices.Enumeration;
 
 namespace GBandBackgroundAgent
 {
+    public static class SharedStateStore
+    {
+        private const string MutexName = "GBand3SharedStateMutex";
+        private const string FileName = "gband_shared_state.txt";
+
+        private static Dictionary<string, string> ReadAllInternal()
+        {
+            var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                using (var iso = IsolatedStorageFile.GetUserStoreForApplication())
+                {
+                    if (!iso.FileExists(FileName)) return dict;
+                    using (var fs = iso.OpenFile(FileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var sr = new StreamReader(fs))
+                    {
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            int eq = line.IndexOf('=');
+                            if (eq > 0)
+                            {
+                                string k = line.Substring(0, eq);
+                                string v = line.Substring(eq + 1).Replace("\\n", "\n");
+                                dict[k] = v;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return dict;
+        }
+
+        private static void WriteAllInternal(Dictionary<string, string> dict)
+        {
+            try
+            {
+                using (var iso = IsolatedStorageFile.GetUserStoreForApplication())
+                {
+                    using (var fs = iso.OpenFile(FileName, FileMode.Create, FileAccess.Write, FileShare.Read))
+                    using (var sw = new StreamWriter(fs))
+                    {
+                        foreach (var kv in dict)
+                        {
+                            string safeVal = (kv.Value ?? "").Replace("\r", "").Replace("\n", "\\n");
+                            sw.WriteLine(kv.Key + "=" + safeVal);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public static string Get(string key, string fallback = "")
+        {
+            try
+            {
+                using (var mutex = new Mutex(false, MutexName))
+                {
+                    bool acquired = false;
+                    try
+                    {
+                        acquired = mutex.WaitOne(1000);
+                        var dict = ReadAllInternal();
+                        string val;
+                        if (dict.TryGetValue(key, out val) && !string.IsNullOrEmpty(val))
+                            return val;
+                    }
+                    finally
+                    {
+                        if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
+                    }
+                }
+            }
+            catch
+            {
+                var dict = ReadAllInternal();
+                string val;
+                if (dict.TryGetValue(key, out val) && !string.IsNullOrEmpty(val))
+                    return val;
+            }
+            return fallback;
+        }
+
+        public static void SetMany(Dictionary<string, string> updates)
+        {
+            try
+            {
+                using (var mutex = new Mutex(false, MutexName))
+                {
+                    bool acquired = false;
+                    try
+                    {
+                        acquired = mutex.WaitOne(1000);
+                        var dict = ReadAllInternal();
+                        foreach (var kv in updates)
+                        {
+                            if (kv.Value == null) dict.Remove(kv.Key);
+                            else dict[kv.Key] = kv.Value;
+                        }
+                        WriteAllInternal(dict);
+                    }
+                    finally
+                    {
+                        if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
+                    }
+                }
+            }
+            catch
+            {
+                var dict = ReadAllInternal();
+                foreach (var kv in updates)
+                {
+                    if (kv.Value == null) dict.Remove(kv.Key);
+                    else dict[kv.Key] = kv.Value;
+                }
+                WriteAllInternal(dict);
+            }
+        }
+
+        public static void Set(string key, string value)
+        {
+            SetMany(new Dictionary<string, string> { { key, value } });
+        }
+    }
+
     public class ScheduledAgent : ScheduledTaskAgent
     {
         public const string TaskName = "GBandPeriodicSyncTask";
         public const string VitalsTileUri = "/MainPage.xaml?tab=vitals";
         public const string SleepTileUri = "/MainPage.xaml?tab=sleep";
 
-        private static readonly Guid ServiceUuid = new Guid("6e40fff0-b5a3-f393-e0a9-e50e24dcca9e");
-        private static readonly Guid WriteCharUuid = new Guid("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
-        private static readonly Guid NotifyCharUuid = new Guid("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
+        private static readonly Guid ServiceUuid = new Guid("6E40FFF0-B5A3-F393-E0A9-E50E24DCCA9E");
+        private static readonly Guid WriteCharUuid = new Guid("6E400002-B5A3-F393-E0A9-E50E24DCCA9E");
+        private static readonly Guid NotifyCharUuid = new Guid("6E400003-B5A3-F393-E0A9-E50E24DCCA9E");
 
         private static volatile bool _classInitialized;
 
@@ -52,13 +180,7 @@ namespace GBandBackgroundAgent
             {
                 try
                 {
-                    var settings = IsolatedStorageSettings.ApplicationSettings;
-                    bool enabled = true;
-                    if (settings.Contains("BgSyncEnabled"))
-                    {
-                        enabled = Convert.ToBoolean(settings["BgSyncEnabled"]);
-                    }
-
+                    bool enabled = SharedStateStore.Get("BgSyncEnabled", "True") == "True";
                     if (!enabled)
                     {
                         NotifyComplete();
@@ -66,14 +188,11 @@ namespace GBandBackgroundAgent
                     }
 
                     int intervalMinutes = 30;
-                    if (settings.Contains("BgSyncIntervalMinutes"))
-                    {
-                        intervalMinutes = Convert.ToInt32(settings["BgSyncIntervalMinutes"]);
-                    }
+                    int.TryParse(SharedStateStore.Get("BgSyncIntervalMinutes", "30"), out intervalMinutes);
 
-                    if (settings.Contains("LastBgSyncUtcTicks"))
+                    long lastTicks = 0;
+                    if (long.TryParse(SharedStateStore.Get("LastBgSyncUtcTicks", "0"), out lastTicks) && lastTicks > 0)
                     {
-                        long lastTicks = Convert.ToInt64(settings["LastBgSyncUtcTicks"]);
                         DateTime lastUtc = new DateTime(lastTicks, DateTimeKind.Utc);
                         if ((DateTime.UtcNow - lastUtc).TotalMinutes < (intervalMinutes - 5))
                         {
@@ -82,15 +201,17 @@ namespace GBandBackgroundAgent
                         }
                     }
 
-                    await SyncBandAndSaveAsync();
-                    settings["LastBgSyncUtcTicks"] = DateTime.UtcNow.Ticks;
-                    settings["LastBgSyncTime"] = DateTime.Now.ToString("dd/MM HH:mm");
-                    settings["LastBgSyncText"] = DateTime.Now.ToString("dd/MM HH:mm");
-                    settings.Save();
+                    string status = await SyncBandAndSaveAsync();
+                    string nowStr = DateTime.Now.ToString("dd/MM HH:mm");
+                    SharedStateStore.SetMany(new Dictionary<string, string>
+                    {
+                        { "LastBgSyncUtcTicks", DateTime.UtcNow.Ticks.ToString() },
+                        { "LastBgSyncTime", nowStr + " (" + status + ")" }
+                    });
                 }
                 catch (Exception ex)
                 {
-                    Debug.WriteLine("BG Sync error: " + ex.Message);
+                    SharedStateStore.Set("LastBgSyncTime", DateTime.Now.ToString("dd/MM HH:mm") + " (Err: " + ex.Message + ")");
                 }
                 finally
                 {
@@ -98,7 +219,7 @@ namespace GBandBackgroundAgent
                     {
                         try
                         {
-                            UpdateAllLiveTiles();
+                            UpdatePrimaryTodayTile();
                         }
                         catch { }
                         NotifyComplete();
@@ -107,19 +228,19 @@ namespace GBandBackgroundAgent
             });
         }
 
-        private async Task SyncBandAndSaveAsync()
+        private async Task<string> SyncBandAndSaveAsync()
         {
             string selector = GattDeviceService.GetDeviceSelectorFromUuid(ServiceUuid);
             var devices = await DeviceInformation.FindAllAsync(selector);
-            if (devices == null || devices.Count == 0) return;
+            if (devices == null || devices.Count == 0) return "No band found";
 
-            using (var service = await GattDeviceService.FromIdAsync(devices[0].Id))
+            var service = await GattDeviceService.FromIdAsync(devices[0].Id);
             {
-                if (service == null) return;
+                if (service == null) return "GATT null";
 
                 var writeChars = service.GetCharacteristics(WriteCharUuid);
                 var notifyChars = service.GetCharacteristics(NotifyCharUuid);
-                if (writeChars.Count == 0 || notifyChars.Count == 0) return;
+                if (writeChars.Count == 0 || notifyChars.Count == 0) return "No UART";
 
                 var writeChar = writeChars[0];
                 var notifyChar = notifyChars[0];
@@ -131,6 +252,8 @@ namespace GBandBackgroundAgent
                 int liveSteps = 0;
                 int liveMeters = 0;
                 int liveCalories = 0;
+                int packetCount = 0;
+                var seenIntervals = new HashSet<int>();
 
                 var gotBattery = new ManualResetEventSlim(false);
                 var gotSteps = new ManualResetEventSlim(false);
@@ -148,18 +271,24 @@ namespace GBandBackgroundAgent
                     }
                     else if (cmd == 0x43)
                     {
+                        packetCount++;
                         if (data[1] == 0xFF)
                         {
                             gotSteps.Set();
                         }
                         else if (data[1] != 0xF0)
                         {
-                            int cal = data[7] | (data[8] << 8);
-                            int stp = data[9] | (data[10] << 8);
-                            int dst = data[11] | (data[12] << 8);
-                            totalCalories += cal;
-                            totalSteps += stp;
-                            totalMeters += dst;
+                            int intervalIndex = data[4];
+                            if (!seenIntervals.Contains(intervalIndex))
+                            {
+                                seenIntervals.Add(intervalIndex);
+                                int cal = data[7] | (data[8] << 8);
+                                int stp = data[9] | (data[10] << 8);
+                                int dst = data[11] | (data[12] << 8);
+                                totalCalories += cal;
+                                totalSteps += stp;
+                                totalMeters += dst;
+                            }
                             if (data[1] >= data[2] - 1) gotSteps.Set();
                         }
                     }
@@ -168,13 +297,13 @@ namespace GBandBackgroundAgent
                         if (data[1] != 0xF0 && data[1] != 0xFF)
                         {
                             int stp = data[1] | (data[2] << 8) | (data[3] << 16);
-                            int cal = data[4] | (data[5] << 8) | (data[6] << 16);
-                            int dst = data[7] | (data[8] << 8) | (data[9] << 16);
-                            if (stp >= 0 && stp <= 200000)
+                            int dst = (data[4] << 16) | (data[5] << 8) | (data[6]);
+                            int cal = (data[7] << 16) | (data[8] << 8) | (data[9]);
+                            if (stp <= 200000)
                             {
                                 liveSteps = stp;
-                                liveCalories = cal;
                                 liveMeters = dst;
+                                liveCalories = cal;
                             }
                         }
                         gotSteps.Set();
@@ -187,42 +316,50 @@ namespace GBandBackgroundAgent
                     await notifyChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                         GattClientCharacteristicConfigurationDescriptorValue.Notify);
 
+                    var writeOpt = writeChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
+                        ? GattWriteOption.WriteWithoutResponse
+                        : GattWriteOption.WriteWithResponse;
+
                     DateTime now = DateTime.Now;
                     byte[] timePkt = BuildPacket(0x01, new byte[] {
                         ToBcd(now.Year % 100), ToBcd(now.Month), ToBcd(now.Day),
                         ToBcd(now.Hour), ToBcd(now.Minute), ToBcd(now.Second), 0x01
                     });
-                    await writeChar.WriteValueAsync(timePkt.AsBuffer(), GattWriteOption.WriteWithoutResponse);
+                    await writeChar.WriteValueAsync(timePkt.AsBuffer(), writeOpt);
                     await Task.Delay(250);
 
                     byte[] batPkt = BuildPacket(0x03, new byte[0]);
-                    await writeChar.WriteValueAsync(batPkt.AsBuffer(), GattWriteOption.WriteWithoutResponse);
-                    gotBattery.Wait(2000);
+                    await writeChar.WriteValueAsync(batPkt.AsBuffer(), writeOpt);
+                    gotBattery.Wait(1800);
 
                     byte[] stepPkt = BuildPacket(0x43, new byte[] { 0x00, 0x0F, 0x00, 0x5F });
-                    await writeChar.WriteValueAsync(stepPkt.AsBuffer(), GattWriteOption.WriteWithoutResponse);
-                    gotSteps.Wait(2500);
+                    await writeChar.WriteValueAsync(stepPkt.AsBuffer(), writeOpt);
+                    gotSteps.Wait(1800);
 
-                    byte[] livePkt = BuildPacket(0x48, new byte[0]);
-                    await writeChar.WriteValueAsync(livePkt.AsBuffer(), GattWriteOption.WriteWithoutResponse);
-                    await Task.Delay(800);
+                    if (packetCount == 0 || (totalSteps == 0 && liveSteps == 0))
+                    {
+                        byte[] livePkt = BuildPacket(0x48, new byte[] { 0x00 });
+                        await writeChar.WriteValueAsync(livePkt.AsBuffer(), writeOpt);
+                        await Task.Delay(800);
+                    }
 
                     int finalSteps = Math.Max(totalSteps, liveSteps);
                     int finalMeters = Math.Max(totalMeters, liveMeters);
                     int finalKcal = (int)Math.Round(Math.Max(totalCalories, liveCalories) / 1000.0);
 
-                    var settings = IsolatedStorageSettings.ApplicationSettings;
-                    if (battery >= 0) settings["CachedBattery"] = battery;
-                    if (finalSteps >= 0 && finalSteps <= 200000)
+                    var updates = new Dictionary<string, string>
                     {
-                        settings["CachedSteps"] = finalSteps;
-                        settings["CachedMeters"] = finalMeters;
-                        settings["CachedDistance"] = finalMeters;
-                        settings["CachedCalories"] = finalKcal;
-                        settings["CachedKcal"] = finalKcal;
-                    }
-                    settings["CachedTodayUpdated"] = DateTime.Now.ToString("dd/MM HH:mm");
-                    settings.Save();
+                        { "CachedSteps", finalSteps.ToString() },
+                        { "CachedMeters", finalMeters.ToString() },
+                        { "CachedDistance", finalMeters.ToString() },
+                        { "CachedCalories", finalKcal.ToString() },
+                        { "CachedKcal", finalKcal.ToString() },
+                        { "CachedTodayUpdated", DateTime.Now.ToString("dd/MM HH:mm") }
+                    };
+                    if (battery >= 0) updates["CachedBattery"] = battery.ToString();
+                    SharedStateStore.SetMany(updates);
+
+                    return "OK: " + finalSteps + " stp";
                 }
                 finally
                 {
@@ -250,31 +387,15 @@ namespace GBandBackgroundAgent
             return pkt;
         }
 
-        private static string GetSettingStr(IsolatedStorageSettings settings, string key, string fallback)
-        {
-            if (settings.Contains(key) && settings[key] != null)
-            {
-                string s = settings[key].ToString();
-                if (!string.IsNullOrWhiteSpace(s)) return s;
-            }
-            return fallback;
-        }
-
         public static void UpdatePrimaryTodayTile()
         {
             try
             {
-                var settings = IsolatedStorageSettings.ApplicationSettings;
-                string steps = GetSettingStr(settings, "CachedSteps", "0");
-                int stepNum = 0;
-                if (int.TryParse(steps, out stepNum) && stepNum > 200000)
-                {
-                    steps = "0";
-                }
-                string meters = GetSettingStr(settings, "CachedMeters", GetSettingStr(settings, "CachedDistance", "0"));
-                string kcal = GetSettingStr(settings, "CachedCalories", GetSettingStr(settings, "CachedKcal", "0"));
-                string bat = GetSettingStr(settings, "CachedBattery", "--");
-                string updated = GetSettingStr(settings, "CachedTodayUpdated", "--");
+                string steps = SharedStateStore.Get("CachedSteps", "0");
+                string meters = SharedStateStore.Get("CachedMeters", SharedStateStore.Get("CachedDistance", "0"));
+                string kcal = SharedStateStore.Get("CachedCalories", SharedStateStore.Get("CachedKcal", "0"));
+                string bat = SharedStateStore.Get("CachedBattery", "--");
+                string updated = SharedStateStore.Get("CachedTodayUpdated", "--");
 
                 string batSuffix = (bat == "--") ? "" : " (" + bat + "%)";
                 string bodyText = steps + " steps\n" + meters + "m | " + kcal + " kcal\n(" + updated + ")";
@@ -305,13 +426,12 @@ namespace GBandBackgroundAgent
 
         public static StandardTileData CreateVitalsTileData()
         {
-            var settings = IsolatedStorageSettings.ApplicationSettings;
-            string hr = GetSettingStr(settings, "CachedHr", "--");
-            string spo2 = GetSettingStr(settings, "CachedSpo2", "--");
-            string stress = GetSettingStr(settings, "CachedStress", "--");
-            string updated = GetSettingStr(settings, "CachedVitalsUpdated", "--");
+            string hr = SharedStateStore.Get("CachedHr", "--");
+            string spo2 = SharedStateStore.Get("CachedSpo2", "--");
+            string stress = SharedStateStore.Get("CachedStress", "--");
+            string updated = SharedStateStore.Get("CachedVitalsUpdated", "--");
 
-            string body = "HR: " + hr + " | SpO2: " + spo2 + "%\nStress: " + stress + "\n(" + updated + ")";
+            int sv = 0; string sDisp = stress; if (int.TryParse(stress, out sv) && sv > 0) { string slvl = sv < 30 ? "Relaxed" : (sv < 60 ? "Normal" : (sv < 80 ? "Medium" : "High")); sDisp = sv + " (" + slvl + ")"; } string body = "HR: " + hr + " | SpO2: " + spo2 + "\nStress: " + sDisp + "\n(" + updated + ")";
             return new StandardTileData
             {
                 Title = "Vitals",
@@ -324,10 +444,9 @@ namespace GBandBackgroundAgent
 
         public static StandardTileData CreateSleepTileData()
         {
-            var settings = IsolatedStorageSettings.ApplicationSettings;
-            string total = GetSettingStr(settings, "CachedSleepTotal", "0h 0m");
-            string stages = GetSettingStr(settings, "CachedSleepStages", "D:0m L:0m A:0m");
-            string updated = GetSettingStr(settings, "CachedSleepUpdated", "--");
+            string total = SharedStateStore.Get("CachedSleepTotal", "0h 0m");
+            string stages = SharedStateStore.Get("CachedSleepStages", "D:0 mins L:0 mins");
+            string updated = SharedStateStore.Get("CachedSleepUpdated", "--");
 
             string body = total + "\n" + stages + "\n(" + updated + ")";
             return new StandardTileData
@@ -345,10 +464,7 @@ namespace GBandBackgroundAgent
             try
             {
                 ShellTile tile = ShellTile.ActiveTiles.FirstOrDefault(t => t.NavigationUri.ToString() == VitalsTileUri);
-                if (tile != null)
-                {
-                    tile.Update(CreateVitalsTileData());
-                }
+                if (tile != null) tile.Update(CreateVitalsTileData());
             }
             catch { }
         }
@@ -358,10 +474,7 @@ namespace GBandBackgroundAgent
             try
             {
                 ShellTile tile = ShellTile.ActiveTiles.FirstOrDefault(t => t.NavigationUri.ToString() == SleepTileUri);
-                if (tile != null)
-                {
-                    tile.Update(CreateSleepTileData());
-                }
+                if (tile != null) tile.Update(CreateSleepTileData());
             }
             catch { }
         }
@@ -374,3 +487,8 @@ namespace GBandBackgroundAgent
         }
     }
 }
+
+
+
+
+

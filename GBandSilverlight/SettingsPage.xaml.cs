@@ -1,9 +1,11 @@
 ﻿using System;
 using System.IO.IsolatedStorage;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Navigation;
+using System.Windows.Threading;
 using Microsoft.Phone.Controls;
 using Microsoft.Phone.Scheduler;
 using GBandBackgroundAgent;
@@ -19,6 +21,7 @@ namespace GBandSilverlight
         private Border[] _intervalCards;
         private TextBlock _statusInfoText;
         private TextBlock _lastSyncInfoText;
+        private DispatcherTimer _pollTimer;
 
         private readonly int[] _intervals = new int[] { 30, 60, 120 };
         private readonly string[] _intervalNames = new string[]
@@ -34,10 +37,12 @@ namespace GBandSilverlight
             BuildSettingsUi();
         }
 
+        protected override void OnNavigatedFrom(NavigationEventArgs e) { base.OnNavigatedFrom(e); if (_pollTimer != null) _pollTimer.Stop(); }
         protected override void OnNavigatedTo(NavigationEventArgs e)
         {
             base.OnNavigatedTo(e);
             RefreshUiState();
+            if (_pollTimer == null) { _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; _pollTimer.Tick += (ts, te) => RefreshUiState(); } _pollTimer.Start();
         }
 
         private void BuildSettingsUi()
@@ -94,7 +99,6 @@ namespace GBandSilverlight
             };
             stack.Children.Add(sectionDesc);
 
-            // Native-style WP8.1 Slider Toggle Row
             var toggleRow = new Grid
             {
                 Margin = new Thickness(0, 0, 0, 18)
@@ -134,17 +138,18 @@ namespace GBandSilverlight
             {
                 bool current = GetBgSyncEnabled();
                 bool next = !current;
+                SharedStateStore.Set("BgSyncEnabled", next.ToString());
                 IsolatedStorageSettings.ApplicationSettings["BgSyncEnabled"] = next;
                 IsolatedStorageSettings.ApplicationSettings.Save();
                 ConfigurePeriodicAgent(next);
                 RefreshUiState();
+            if (_pollTimer == null) { _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; _pollTimer.Tick += (ts, te) => RefreshUiState(); } _pollTimer.Start();
             };
 
             Grid.SetColumn(_toggleTrack, 1);
             toggleRow.Children.Add(_toggleTrack);
             stack.Children.Add(toggleRow);
 
-            // Interval selector panel (shown only when enabled)
             _intervalPanel = new StackPanel
             {
                 Margin = new Thickness(0, 0, 0, 20)
@@ -182,10 +187,12 @@ namespace GBandSilverlight
 
                 card.Tap += (s, e) =>
                 {
+                    SharedStateStore.Set("BgSyncIntervalMinutes", _intervals[idx].ToString());
                     IsolatedStorageSettings.ApplicationSettings["BgSyncIntervalMinutes"] = _intervals[idx];
                     IsolatedStorageSettings.ApplicationSettings.Save();
                     ConfigurePeriodicAgent(true);
                     RefreshUiState();
+            if (_pollTimer == null) { _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; _pollTimer.Tick += (ts, te) => RefreshUiState(); } _pollTimer.Start();
                 };
 
                 _intervalCards[idx] = card;
@@ -194,13 +201,12 @@ namespace GBandSilverlight
 
             stack.Children.Add(_intervalPanel);
 
-            // Status / diagnostics
             _statusInfoText = new TextBlock
             {
                 Text = "OS Task Registered: Checking...",
                 FontSize = 18,
                 Foreground = new SolidColorBrush(Colors.LightGray),
-                Margin = new Thickness(0, 8, 0, 4)
+                Margin = new Thickness(0, 4, 0, 4)
             };
             stack.Children.Add(_statusInfoText);
 
@@ -218,17 +224,23 @@ namespace GBandSilverlight
                 Content = "Test Background Task Now",
                 FontSize = 20
             };
-            testBtn.Click += (s, e) =>
+            testBtn.Click += async (s, e) =>
             {
                 try
                 {
+                    _lastSyncInfoText.Text = "Last background sync: Launching...";
+                    SharedStateStore.Set("LastBgSyncUtcTicks", "0");
+                    SharedStateStore.Set("LastBgSyncTime", "Launching...");
+                    if (MainPage.ActiveBle != null) MainPage.ActiveBle.Disconnect();
                     ConfigurePeriodicAgent(true);
                     ScheduledActionService.LaunchForTest(ScheduledAgent.TaskName, TimeSpan.FromSeconds(1));
-                    MessageBox.Show("Background task triggered! It will run in ~1 second.");
+                    await Task.Delay(3500);
+                    RefreshUiState();
+            if (_pollTimer == null) { _pollTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) }; _pollTimer.Tick += (ts, te) => RefreshUiState(); } _pollTimer.Start();
                 }
                 catch (Exception ex)
                 {
-                    MessageBox.Show("Test error: " + ex.Message);
+                    _lastSyncInfoText.Text = "Last background sync: Err - " + ex.Message;
                 }
             };
             stack.Children.Add(testBtn);
@@ -272,31 +284,39 @@ namespace GBandSilverlight
                 _statusInfoText.Text = "OS Task Registered: Unknown";
             }
 
-            var settings = IsolatedStorageSettings.ApplicationSettings;
-            string lastBg = settings.Contains("LastBgSyncText") ? settings["LastBgSyncText"].ToString() : "--";
+            string lastBg = SharedStateStore.Get("LastBgSyncTime", "--");
             _lastSyncInfoText.Text = "Last background sync: " + lastBg;
         }
 
         public static bool GetBgSyncEnabled()
         {
+            string val = SharedStateStore.Get("BgSyncEnabled", "");
+            if (!string.IsNullOrEmpty(val)) return val == "True";
             var settings = IsolatedStorageSettings.ApplicationSettings;
             if (!settings.Contains("BgSyncEnabled"))
             {
                 settings["BgSyncEnabled"] = true;
                 settings.Save();
             }
-            return (bool)settings["BgSyncEnabled"];
+            bool b = (bool)settings["BgSyncEnabled"];
+            SharedStateStore.Set("BgSyncEnabled", b.ToString());
+            return b;
         }
 
         public static int GetBgSyncInterval()
         {
+            string val = SharedStateStore.Get("BgSyncIntervalMinutes", "");
+            int parsed;
+            if (int.TryParse(val, out parsed) && parsed > 0) return parsed;
             var settings = IsolatedStorageSettings.ApplicationSettings;
             if (!settings.Contains("BgSyncIntervalMinutes"))
             {
                 settings["BgSyncIntervalMinutes"] = 30;
                 settings.Save();
             }
-            return (int)settings["BgSyncIntervalMinutes"];
+            int m = (int)settings["BgSyncIntervalMinutes"];
+            SharedStateStore.Set("BgSyncIntervalMinutes", m.ToString());
+            return m;
         }
 
         public static void ConfigurePeriodicAgent(bool enable)
@@ -313,7 +333,7 @@ namespace GBandSilverlight
                 {
                     var task = new PeriodicTask(ScheduledAgent.TaskName)
                     {
-                        Description = "Syncs G-Band 3 time, battery, and steps and updates Live Tiles."
+                        Description = "Syncs G-Band 3 time, battery, and steps and updates Live Tile."
                     };
                     ScheduledActionService.Add(task);
                 }
@@ -324,3 +344,4 @@ namespace GBandSilverlight
         }
     }
 }
+
